@@ -1,0 +1,48 @@
+name: AgenticOS synthetic lab bootstrap
+on:
+  push:
+    paths:
+      - '.github/workflows/agenticos-bootstrap.yml'
+permissions: {}
+concurrency:
+  group: synthetic-lab
+  cancel-in-progress: false
+jobs:
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    env:
+      AGENTICOS_VERSION: '1.125.0'
+    steps:
+      - name: Boot the official platform and a local model
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab=$(mktemp -d)
+          cd "$lab"
+          curl --fail --silent --show-error --location --retry 2 https://raw.githubusercontent.com/vstorm-co/agenticos/v1.125.0/docker-compose.yml -o docker-compose.yml
+          cleanup() {
+            docker rm -f synthetic-ollama >/dev/null 2>&1 || true
+            docker compose -p synthetic --profile sandbox down --volumes --remove-orphans >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+          free -h
+          df -h .
+          export SANDBOXD_TOKEN=$(openssl rand -hex 32)
+          echo "::add-mask::$SANDBOXD_TOKEN"
+          docker compose -p synthetic --profile sandbox up -d --quiet-pull
+          for i in {1..48}; do
+            if curl -fsSL --max-time 5 http://127.0.0.1:3000/ -o /tmp/synthetic-console.html; then break; fi
+            sleep 5
+          done
+          test -s /tmp/synthetic-console.html
+          echo 'PASS: console HTTP responds on the runner'
+          docker compose -p synthetic --profile sandbox ps -a
+          docker run -d --name synthetic-ollama --network synthetic_default --env OLLAMA_NO_CLOUD=1 -p 127.0.0.1:11434:11434 ollama/ollama:0.13.5 >/dev/null
+          for i in {1..18}; do
+            if curl -fsS --max-time 3 http://127.0.0.1:11434/api/tags >/dev/null; then break; fi
+            sleep 3
+          done
+          docker exec synthetic-ollama ollama pull qwen2.5-coder:1.5b
+          curl -fsS --max-time 120 http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' --data '{"model":"qwen2.5-coder:1.5b","prompt":"Return one word: READY","stream":false,"options":{"num_predict":8}}' | jq -e 'if .done and (.response | type == "string" and length > 0) then "PASS: local model generated a reply" else error("No local inference") end'
+          echo 'BOOTSTRAP ONLY: no AgenticOS task, review, or isolation acceptance is claimed.'
