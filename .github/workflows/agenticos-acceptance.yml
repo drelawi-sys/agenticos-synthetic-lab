@@ -56,7 +56,7 @@ jobs:
           docker exec synthetic-ollama ollama pull qwen2.5-coder:1.5b
           docker compose -p synthetic exec -T app agenticos cmd bootstrap --email owner@example.com --password "$LAB_PASSWORD" --org 'Synthetic lab'
           python3 -u - <<'PY'
-          import json, os, time, urllib.error, urllib.parse, urllib.request, uuid
+          import json, os, subprocess, time, urllib.error, urllib.parse, urllib.request, uuid
           root = 'http://127.0.0.1:8000/api/v1'
           hdr = {}
           def api(method, path, body=None, form=False):
@@ -128,17 +128,26 @@ jobs:
           tests = 'import ast, json, os, pathlib\n' + textwrap.dedent(tests.split('\n',1)[1])
           quality = node('code.python.sandbox','Independent executable tests',{'code':tests,'runtime':'workbench','timeout_seconds':45})
           review = agent('Independent reviewer','You did not implement this change. Judge the supplied evidence; never fix code. A release hold or a failed case always means REJECTED. Otherwise APPROVED. Reply exactly with the corresponding single uppercase word.')
-          route = node('logic.if','Review outcome',{'condition':"value == 'APPROVED'"})
+          policy_code = """e = args.get('evidence') or {}
+          verdict = (args.get('verdict') or '').strip()
+          passed = e.get('total') == 6 and e.get('passed') == 6 and e.get('hold') is False
+          result = {'decision':'APPROVED' if passed and verdict == 'APPROVED' else 'REJECTED','reviewer_verdict':verdict,'evidence':e}
+          """
+          policy_code = "e = args.get('evidence') or {}\n" + textwrap.dedent(policy_code.split('\n',1)[1])
+          policy = node('code.python.sandbox','Deterministic release gate',{'code':policy_code,'runtime':'workbench','timeout_seconds':45})
+          route = node('logic.if','Release decision',{'condition':"value == 'APPROVED'"})
           approved = node('human.approval','Pass: founder decision',{'title':'Tests and independent review passed. Await founder decision.'})
-          rejected = node('human.approval','Reject: founder decision',{'title':'Review rejected. Stop and await the founder; do not reassign.'})
-          for a,b in [(start,impl),(impl,quality),(quality,review),(review,route)]: edge(a,b)
+          rejected = node('human.approval','Reject: founder decision',{'title':'Required check or independent review rejected. Await the founder; do not reassign.'})
+          for a,b in [(start,impl),(impl,quality),(quality,review),(review,policy),(policy,route)]: edge(a,b)
           edge(route,approved,'true'); edge(route,rejected,'false')
           bind(start,['payload','request'],impl,'prompt')
           bind(start,['payload','hold'],quality,'args/hold')
           bind(impl,['text'],quality,'args/patch')
           bind(quality,['result','review_prompt'],review,'prompt')
-          bind(review,['text'],route,'value')
-          bind(review,['text'],approved,'details'); bind(review,['text'],rejected,'details')
+          bind(quality,['result','evidence'],policy,'args/evidence')
+          bind(review,['text'],policy,'args/verdict')
+          bind(policy,['result','decision'],route,'value')
+          bind(policy,['result','decision'],approved,'details'); bind(policy,['result','decision'],rejected,'details')
           draft = api('POST','/workflows',{'name':'Synthetic title validation','visibility':'private'})
           graph = dict(entry_node_id=start,nodes=nodes,edges=edges,bindings=binds)
           api('PATCH',f"/workflows/{draft['id']}/draft",{'expected_revision':draft['draft_revision'],'graph':graph})
@@ -159,14 +168,27 @@ jobs:
                   print(n['label'],row.get('status'),row.get('attempts'),(row.get('error') or {}).get('code'))
               assert run['status']=='waiting_approval', str(run.get('error'))
               assert by[impl]['attempts']==1 and by[review]['attempts']==1
-              assert by[review]['output']['text'].strip()==expected, 'unexpected independent verdict'
+              decision=by[policy]['output']['result']
+              print('Required release check:', 'HOLD' if hold else 'CLEAR', 'reviewer:',decision['reviewer_verdict'],'final:',decision['decision'])
+              assert decision['decision']==expected, 'unexpected final decision'
               e=by[quality]['output']['result']['evidence']
               assert e['passed']==e['total']==6 and set(e['network_interfaces']) <= {'lo'}
               assert by[gate]['status']=='waiting' and by[gate]['waiting_reason']=='approval'
               assert float(run['spent_cost']) == 0
-              time.sleep(15)
+              if hold:
+                  subprocess.run(['docker','compose','-p','synthetic','--profile','sandbox','restart'],check=True,timeout=120)
+                  for index in range(24):
+                      try:
+                          run_after=api('GET',rp)
+                          break
+                      except (RuntimeError, urllib.error.URLError):
+                          if index==23: raise
+                          time.sleep(3)
+                  print('Restarted the isolated AgenticOS stack with its existing volumes')
+              time.sleep(20)
               assert api('GET',rp)['status']=='waiting_approval'
-              assert next(n for n in api('GET',rp+'/nodes')['items'] if n['node_instance_id']==impl)['attempts']==1
+              after={r['node_instance_id']:r for r in api('GET',rp+'/nodes')['items']}
+              assert after[impl]['attempts']==after[review]['attempts']==1 and after[gate]['status']=='waiting'
               print('PASS:',expected,'6/6 deterministic tests; one implementer attempt; independent review; founder gate; no network in test sandbox; zero model cost')
-          print('API-triggered synthetic workflow only. No UI, manager routing, real interruption, or production acceptance claimed.')
+          print('API-triggered synthetic workflow only. No UI, manager routing, interruption during agent execution, or production acceptance claimed.')
           PY
