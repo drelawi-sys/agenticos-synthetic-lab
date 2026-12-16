@@ -20,7 +20,19 @@ jobs:
           set -euo pipefail
           lab=$(mktemp -d)
           cd "$lab"
-          curl --fail --silent --show-error --location --retry 2 https://raw.githubusercontent.com/vstorm-co/agenticos/v1.125.0/docker-compose.yml -o docker-compose.yml
+          upstream=https://raw.githubusercontent.com/vstorm-co/agenticos/v1.125.0
+          curl -fsSL --retry 2 "$upstream/docker-compose.yml" -o docker-compose.yml
+          mkdir -p docker/browser-egress
+          curl -fsSL --retry 2 "$upstream/docker/browser-egress/squid.conf" -o docker/browser-egress/squid.conf
+          test -s docker/browser-egress/squid.conf
+          sed -i -e 's/"8000:8000"/"127.0.0.1:8000:8000"/' -e 's/"3000:3000"/"127.0.0.1:3000:3000"/' docker-compose.yml
+          export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
+          export SANDBOX_WORKSPACE_ROOT="$lab/sandbox-workspaces"
+          sudo install -d -m 0700 -o 10001 -g 10001 "$SANDBOX_WORKSPACE_ROOT"
+          export SANDBOXD_TOKEN=$(openssl rand -hex 32)
+          echo "::add-mask::$SANDBOXD_TOKEN"
+          printf 'SANDBOXD_TOKEN=%s\nSANDBOXD_URL=http://sandboxd:8080\n' "$SANDBOXD_TOKEN" > .env
+          chmod 600 .env
           cleanup() {
             docker rm -f synthetic-ollama >/dev/null 2>&1 || true
             docker compose -p synthetic --profile sandbox down --volumes --remove-orphans >/dev/null 2>&1 || true
@@ -28,21 +40,14 @@ jobs:
           trap cleanup EXIT
           free -h
           df -h .
-          export SANDBOXD_TOKEN=$(openssl rand -hex 32)
-          echo "::add-mask::$SANDBOXD_TOKEN"
           docker compose -p synthetic --profile sandbox up -d --quiet-pull
-          for i in {1..48}; do
-            if curl -fsSL --max-time 5 http://127.0.0.1:3000/ -o /tmp/synthetic-console.html; then break; fi
-            sleep 5
-          done
-          test -s /tmp/synthetic-console.html
-          echo 'PASS: console HTTP responds on the runner'
+          curl -fsS --retry 24 --retry-delay 4 --retry-all-errors --max-time 5 http://127.0.0.1:3000/api/health >/dev/null
+          curl -fsS --max-time 5 http://127.0.0.1:8000/api/v1/health >/dev/null
+          echo 'PASS: console and API health endpoints respond'
           docker compose -p synthetic --profile sandbox ps -a
-          docker run -d --name synthetic-ollama --network synthetic_default --env OLLAMA_NO_CLOUD=1 -p 127.0.0.1:11434:11434 ollama/ollama:0.13.5 >/dev/null
-          for i in {1..18}; do
-            if curl -fsS --max-time 3 http://127.0.0.1:11434/api/tags >/dev/null; then break; fi
-            sleep 3
-          done
+          docker run -d --name synthetic-ollama --network synthetic_backend --env OLLAMA_NO_CLOUD=1 -p 127.0.0.1:11434:11434 ollama/ollama:0.13.5 >/dev/null
+          curl -fsS --retry 12 --retry-delay 3 --retry-all-errors --max-time 4 http://127.0.0.1:11434/api/tags >/dev/null
           docker exec synthetic-ollama ollama pull qwen2.5-coder:1.5b
           curl -fsS --max-time 120 http://127.0.0.1:11434/api/generate -H 'Content-Type: application/json' --data '{"model":"qwen2.5-coder:1.5b","prompt":"Return one word: READY","stream":false,"options":{"num_predict":8}}' | jq -e 'if .done and (.response | type == "string" and length > 0) then "PASS: local model generated a reply" else error("No local inference") end'
+          docker compose -p synthetic exec -T app python -c "import json,urllib.request; assert json.load(urllib.request.urlopen('http://synthetic-ollama:11434/api/tags',timeout=5))['models']; print('PASS: AgenticOS container reaches the local model server')"
           echo 'BOOTSTRAP ONLY: no AgenticOS task, review, or isolation acceptance is claimed.'
