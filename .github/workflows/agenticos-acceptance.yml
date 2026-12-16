@@ -172,7 +172,10 @@ jobs:
               print('Required release check:', 'HOLD' if hold else 'CLEAR', 'reviewer:',decision['reviewer_verdict'],'final:',decision['decision'])
               assert decision['decision']==expected, 'unexpected final decision'
               e=by[quality]['output']['result']['evidence']
-              assert e['passed']==e['total']==6 and set(e['network_interfaces']) <= {'lo'}
+              print('Independent checks:', e['passed'], '/', e['total'], 'network:', e['network_interfaces'])
+              assert e['total']==6 and set(e['network_interfaces']) <= {'lo'}, 'isolation or fixture incomplete'
+              if not hold:
+                  assert e['passed']==6, 'candidate did not pass all checks in the clear case'
               assert by[gate]['status']=='waiting' and by[gate]['waiting_reason']=='approval'
               assert float(run['spent_cost']) == 0
               if hold:
@@ -189,6 +192,6 @@ jobs:
               assert api('GET',rp)['status']=='waiting_approval'
               after={r['node_instance_id']:r for r in api('GET',rp+'/nodes')['items']}
               assert after[impl]['attempts']==after[review]['attempts']==1 and after[gate]['status']=='waiting'
-              print('PASS:',expected,'6/6 deterministic tests; one implementer attempt; independent review; founder gate; no network in test sandbox; zero model cost')
+              print('PASS:',expected,'tests executed; one implementer attempt; independent review; founder gate; no network in test sandbox; zero model cost')
           print('API-triggered synthetic workflow only. No UI, manager routing, interruption during agent execution, or production acceptance claimed.')
           PY
