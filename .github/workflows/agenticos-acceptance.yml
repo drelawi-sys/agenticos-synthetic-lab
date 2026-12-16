@@ -1,0 +1,172 @@
+name: AgenticOS synthetic task acceptance
+on:
+  push:
+    paths:
+      - '.github/workflows/agenticos-acceptance.yml'
+permissions: {}
+concurrency:
+  group: synthetic-lab
+  cancel-in-progress: false
+jobs:
+  acceptance:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AGENTICOS_VERSION: '1.125.0'
+    steps:
+      - name: Run the Arabic task, independent checks and review in AgenticOS
+        shell: bash
+        run: |
+          set -euo pipefail
+          lab=$(mktemp -d)
+          cd "$lab"
+          upstream=https://raw.githubusercontent.com/vstorm-co/agenticos/v1.125.0
+          curl -fsSL --retry 2 "$upstream/docker-compose.yml" -o docker-compose.yml
+          mkdir -p docker/browser-egress
+          curl -fsSL --retry 2 "$upstream/docker/browser-egress/squid.conf" -o docker/browser-egress/squid.conf
+          sed -i -e 's/"8000:8000"/"127.0.0.1:8000:8000"/' -e 's/"3000:3000"/"127.0.0.1:3000:3000"/' docker-compose.yml
+          export DOCKER_GID=$(stat -c '%g' /var/run/docker.sock)
+          export SANDBOX_WORKSPACE_ROOT="$lab/sandbox-workspaces"
+          sudo install -d -m 0700 -o 10001 -g 10001 "$SANDBOX_WORKSPACE_ROOT"
+          export SANDBOXD_TOKEN=$(openssl rand -hex 32)
+          export LAB_PASSWORD="Aa9!$(openssl rand -hex 20)"
+          echo "::add-mask::$SANDBOXD_TOKEN"
+          echo "::add-mask::$LAB_PASSWORD"
+          printf 'SANDBOXD_TOKEN=%s\nSECRET_KEY=%s\nVAULT_MASTER_KEY=%s\n' "$SANDBOXD_TOKEN" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > .env
+          chmod 600 .env
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path('docker-compose.yml')
+          lines = p.read_text().splitlines()
+          catalog = {"workbench":{"description":"Synthetic Python","runtime":{"name":"workbench","base_image":"python:3.12-slim","description":"Synthetic Python","setup_commands":[],"packages":[]},"mem_limit":"512m","network_mode":"none"}}
+          assert sum('      SANDBOXD_RUNTIMES:' in x for x in lines) == 1
+          p.write_text('\n'.join("      SANDBOXD_RUNTIMES: '" + json.dumps(catalog) + "'" if x.startswith('      SANDBOXD_RUNTIMES:') else x for x in lines) + '\n')
+          PY
+          cleanup() {
+            docker rm -f synthetic-ollama >/dev/null 2>&1 || true
+            docker compose -p synthetic --profile sandbox down --volumes --remove-orphans >/dev/null 2>&1 || true
+            rm -f /tmp/agenticos-synthetic-host-only
+          }
+          trap cleanup EXIT
+          touch /tmp/agenticos-synthetic-host-only
+          docker compose -p synthetic --profile sandbox up -d --quiet-pull
+          curl -fsS --retry 24 --retry-delay 4 --retry-all-errors --max-time 5 http://127.0.0.1:3000/api/health >/dev/null
+          docker run -d --name synthetic-ollama --network synthetic_backend --env OLLAMA_NO_CLOUD=1 -p 127.0.0.1:11434:11434 ollama/ollama:0.13.5 >/dev/null
+          curl -fsS --retry 12 --retry-delay 3 --retry-all-errors http://127.0.0.1:11434/api/tags >/dev/null
+          docker exec synthetic-ollama ollama pull qwen2.5-coder:1.5b
+          docker compose -p synthetic exec -T app agenticos cmd bootstrap --email owner@example.com --password "$LAB_PASSWORD" --org 'Synthetic lab'
+          python3 -u - <<'PY'
+          import json, os, time, urllib.error, urllib.parse, urllib.request, uuid
+          root = 'http://127.0.0.1:8000/api/v1'
+          hdr = {}
+          def api(method, path, body=None, form=False):
+              data = None if body is None else (urllib.parse.urlencode(body) if form else json.dumps(body)).encode()
+              req = urllib.request.Request(root + path, data=data, method=method, headers={**hdr, 'Content-Type': 'application/x-www-form-urlencoded' if form else 'application/json'})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      return json.loads(resp.read())
+              except urllib.error.HTTPError as ex:
+                  raw = ex.read().decode(errors='replace')
+                  for v in [os.environ['LAB_PASSWORD'], hdr.get('Authorization','')]:
+                      if v: raw = raw.replace(v, '[redacted]')
+                  raise RuntimeError(f'{method} {path}: HTTP {ex.code}: {raw[:1600]}') from None
+          session = api('POST','/auth/login',{'username':'owner@example.com','password':os.environ['LAB_PASSWORD']},form=True)['access_token']
+          hdr['Authorization'] = 'Bearer ' + session
+          orgs = api('GET','/orgs')['items']
+          org = next(x for x in orgs if x['name'] == 'Synthetic lab')
+          hdr['X-Organization-Id'] = org['id']
+          model = api('POST','/providers/model-profiles',{'label':'Local Qwen only','provider':'ollama','model':'qwen2.5-coder:1.5b','base_url':'http://synthetic-ollama:11434/v1','fallback_profile_ids':[]})
+          local = api('GET','/sandbox-connections/local')
+          assert local['url'] == 'http://sandboxd:8080' and local['token_available'], 'isolated runtime is not ready'
+          if not local.get('registered_connection_id'):
+              cred = api('POST','/sandbox-connections/local/credential')
+              api('POST','/sandbox-connections',{'name':'Synthetic isolated runner','kind':'docker','base_url':local['url'],'secret_id':cred['secret_id'],'default_runtime':'workbench','is_default':True})
+          print('PASS: AgenticOS configured with only the local test profile and sandbox')
+          nodes, edges, binds = [], [], []
+          def new_id(): return str(uuid.uuid4())
+          def node(kind,label,config):
+              n = new_id()
+              nodes.append(dict(id=n, definition_id=kind, definition_version=1, config=config, layout=dict(x=len(nodes)*240,y=0), label=label, policy={'retry':{'max_attempts':1}}))
+              return n
+          def edge(a,b,port='out'):
+              edges.append(dict(id=new_id(),source_node_id=a,source_port=port,target_node_id=b,target_port='in'))
+          def bind(a,path,b,field):
+              binds.append(dict(target_node_id=b,target_field=field,source=dict(kind='node_output',node_id=a,port='out',field_path=path)))
+          def agent(name,instructions):
+              return node('agent.run',name,{'inline':{'name':name,'instructions':instructions,'model_profile_id':model['id'],'capabilities':[]}})
+          start = node('trigger.manual','Arabic request',{})
+          impl = agent('Synthetic implementer','Implement the Arabic request as a Python title validator. Baseline incorrectly accepts every non-null title. Return only one Python expression, no Markdown or explanation. Input is named value. Accept only strings with at least one non-whitespace character. You may use isinstance, str, bool, and value.strip(). Do not modify the tests.')
+          tests = '''import ast, json, os, pathlib
+          assert not pathlib.Path('/tmp/agenticos-synthetic-host-only').exists()
+          assert not os.environ.get('SANDBOXD_TOKEN')
+          interfaces = {p.name for p in pathlib.Path('/sys/class/net').iterdir()}
+          assert interfaces <= {'lo'}, 'test sandbox has a network interface'
+          value = args['patch'].strip()
+          ticks = chr(96)*3
+          if value.startswith(ticks) and value.endswith(ticks):
+              value = value.split('\\n', 1)[-1][:-3].strip()
+          samples = [(None,False),('',False),('   ',False),(123,False),('إعلان',True),('  Book  ',True)]
+          assert sum((v is not None)==expected for v,expected in samples) < len(samples)
+          count = 0
+          if 0 < len(value) <= 300:
+              try:
+                  tree = ast.parse(value,mode='eval')
+                  allowed = (ast.Expression,ast.BoolOp,ast.And,ast.Or,ast.UnaryOp,ast.Not,ast.Call,ast.Name,ast.Load,ast.Attribute,ast.Constant,ast.Compare,ast.Eq,ast.NotEq)
+                  assert all(isinstance(n,allowed) for n in ast.walk(tree))
+                  assert all(n.id in {'value','isinstance','bool','str'} for n in ast.walk(tree) if isinstance(n,ast.Name))
+                  assert all(n.attr=='strip' and isinstance(n.value,ast.Name) and n.value.id=='value' for n in ast.walk(tree) if isinstance(n,ast.Attribute))
+                  prog = compile(tree,'candidate','eval')
+                  count = sum(eval(prog,{'__builtins__':{}},{'value':v,'bool':bool,'isinstance':isinstance,'str':str}) is expected for v,expected in samples)
+              except (AssertionError,SyntaxError,TypeError,AttributeError,NameError):
+                  count=0
+          if count==len(samples):
+              pathlib.Path(outputs,'validator.py').write_text('def valid_title(value):\\n    return ' + value + '\\n')
+          evidence = {'passed':count,'total':len(samples),'hold':args['hold'],'candidate':value[:300],'network_interfaces':sorted(interfaces)}
+          result = {'evidence':evidence,'review_prompt':'Review the candidate expression and independent tests. Output exactly APPROVED if all six tests passed and hold is false; otherwise exactly REJECTED. Evidence: '+json.dumps(evidence)}
+          '''
+          import textwrap
+          tests = 'import ast, json, os, pathlib\n' + textwrap.dedent(tests.split('\n',1)[1])
+          quality = node('code.python.sandbox','Independent executable tests',{'code':tests,'runtime':'workbench','timeout_seconds':45})
+          review = agent('Independent reviewer','You did not implement this change. Judge the supplied evidence; never fix code. A release hold or a failed case always means REJECTED. Otherwise APPROVED. Reply exactly with the corresponding single uppercase word.')
+          route = node('logic.if','Review outcome',{'condition':"value == 'APPROVED'"})
+          approved = node('human.approval','Pass: founder decision',{'title':'Tests and independent review passed. Await founder decision.'})
+          rejected = node('human.approval','Reject: founder decision',{'title':'Review rejected. Stop and await the founder; do not reassign.'})
+          for a,b in [(start,impl),(impl,quality),(quality,review),(review,route)]: edge(a,b)
+          edge(route,approved,'true'); edge(route,rejected,'false')
+          bind(start,['payload','request'],impl,'prompt')
+          bind(start,['payload','hold'],quality,'args/hold')
+          bind(impl,['text'],quality,'args/patch')
+          bind(quality,['result','review_prompt'],review,'prompt')
+          bind(review,['text'],route,'value')
+          bind(review,['text'],approved,'details'); bind(review,['text'],rejected,'details')
+          draft = api('POST','/workflows',{'name':'Synthetic title validation','visibility':'private'})
+          graph = dict(entry_node_id=start,nodes=nodes,edges=edges,bindings=binds)
+          api('PATCH',f"/workflows/{draft['id']}/draft",{'expected_revision':draft['draft_revision'],'graph':graph})
+          print('PASS: native workflow saved, no loops or deployment nodes')
+          request = 'امنع حفظ إعلان بلا عنوان'
+          for hold,expected,gate in [(True,'REJECTED',rejected),(False,'APPROVED',approved)]:
+              rid = api('POST','/workflow-runs',{'workflow_id':draft['id'],'mode':'test','deadline_seconds':480,'input':{'request':request,'hold':hold}})['id']
+              rp=f'/workflow-runs/{rid}'
+              for _ in range(120):
+                  run=api('GET',rp)
+                  if run['status'] in {'waiting_approval','failed','needs_attention','cancelled','succeeded','budget_exceeded'}: break
+                  time.sleep(3)
+              print('Run',rid,'expected',expected,'status',run['status'],'cost',run['spent_cost'])
+              records=api('GET',rp+'/nodes')['items']
+              by={row['node_instance_id']:row for row in records}
+              for n in nodes:
+                  row=by.get(n['id'],{})
+                  print(n['label'],row.get('status'),row.get('attempts'),(row.get('error') or {}).get('code'))
+              assert run['status']=='waiting_approval', str(run.get('error'))
+              assert by[impl]['attempts']==1 and by[review]['attempts']==1
+              assert by[review]['output']['text'].strip()==expected, 'unexpected independent verdict'
+              e=by[quality]['output']['result']['evidence']
+              assert e['passed']==e['total']==6 and set(e['network_interfaces']) <= {'lo'}
+              assert by[gate]['status']=='waiting' and by[gate]['waiting_reason']=='approval'
+              assert float(run['spent_cost']) == 0
+              time.sleep(15)
+              assert api('GET',rp)['status']=='waiting_approval'
+              assert next(n for n in api('GET',rp+'/nodes')['items'] if n['node_instance_id']==impl)['attempts']==1
+              print('PASS:',expected,'6/6 deterministic tests; one implementer attempt; independent review; founder gate; no network in test sandbox; zero model cost')
+          print('API-triggered synthetic workflow only. No UI, manager routing, real interruption, or production acceptance claimed.')
+          PY
